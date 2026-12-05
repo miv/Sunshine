@@ -47,21 +47,22 @@
 </div>
 
 > [!IMPORTANT]
-> This is a remote-desktop-focused fork of Sunshine. It is designed to be used with
-> [fxgl/moonlight-qt](https://github.com/fxgl/moonlight-qt) and the bundled
-> [fxgl/moonlight-common-c](https://github.com/fxgl/moonlight-common-c) protocol fork.
+> This is a remote-desktop-focused fork of Sunshine that builds on the
+> [fxgl](https://github.com/fxgl/Sunshine) remote-desktop work. It is designed to be used with
+> [miv/moonlight-qt](https://github.com/miv/moonlight-qt) and the
+> [miv/moonlight-common-c](https://github.com/miv/moonlight-common-c) protocol fork.
 
 ## Why this fork exists
 
-This fork adds clipboard and text-input behavior for controlling a remote PC or Mac as a desktop rather than only as a game-streaming target:
+This fork adds clipboard, keyboard and display behavior for controlling a remote PC or Mac as a desktop rather than only as a game-streaming target:
 
-- **Bidirectional UTF-8 clipboard synchronization.** Clipboard writes from Moonlight are applied immediately on the host.
-- **Focus-aware host-to-client transfer.** Sunshine snapshots the host clipboard when Moonlight gains focus. When Moonlight loses focus, Sunshine sends the current text only if it differs from that snapshot. There is no continuous polling or unsolicited clipboard broadcast.
+- **Bidirectional clipboard synchronization.** UTF-8 text and PNG images written by Moonlight are applied immediately on the host. On Windows, images are published as PNG and as a bitmap, so browsers, Office and Paint can all paste them.
+- **Focus-aware host-to-client transfer.** Sunshine snapshots the host clipboard when Moonlight gains focus. When Moonlight loses focus, Sunshine sends the current text if it differs from that snapshot, or the current image if one was copied in the meantime. There is no continuous polling or unsolicited clipboard broadcast.
 - **Origin tracking.** A clipboard write received from a Moonlight client updates that session's snapshot, so it is not reported back as a remote change.
-- **Unicode text input on macOS.** Text composed with the Moonlight client's keyboard layout can be injected without depending on the host keyboard layout.
+- **Keyboard layout synchronization.** The host switches the focused application to the keyboard layout that matches the one selected in Moonlight.
 - **Active-window display following.** Matching Moonlight clients can request the capture display containing the foreground window, with native detection on macOS and Windows.
 
-Clipboard payloads are text-only and limited to 60 KiB. Host clipboard integration is currently implemented on **macOS and Windows**; unsupported platforms do not advertise the capability. The full feature set requires the matching fxgl Moonlight client and the pinned `moonlight-common-c` submodule.
+Clipboard text is limited to 60 KiB and images to 16 MiB of PNG data. Host clipboard integration is implemented on **macOS and Windows**; unsupported platforms do not advertise the capability. The full feature set requires the matching Moonlight client and the pinned `moonlight-common-c` protocol fork.
 
 ## ℹ️ About
 
