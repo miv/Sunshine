@@ -58,10 +58,20 @@ namespace stream {
    */
   std::optional<video::config_t> make_adaptive_video_config(const config_t &config, std::string_view payload);
 
-  /** Encode the host display list for Moonlight's control-channel extension. */
+  /**
+   * @brief Encode the host display list for Moonlight's control-channel extension.
+   * @param display_names Capture display names.
+   * @param current_display Index of the display being captured.
+   * @return Encoded payload, or an empty string when the list does not fit in one control message.
+   */
   std::string make_host_display_list_payload(const std::vector<std::string> &display_names, int current_display);
 
-  /** Validate and decode a requested host display index. */
+  /**
+   * @brief Validate and decode a requested host display index.
+   * @param payload Raw SS_HOST_DISPLAY_SWITCH_PTYPE payload.
+   * @param display_count Number of displays the index must fall within.
+   * @return Requested index, or std::nullopt when the payload is malformed or out of range.
+   */
   std::optional<std::uint16_t> parse_host_display_switch(std::string_view payload, std::size_t display_count);
 
   /**

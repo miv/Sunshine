@@ -45,15 +45,25 @@ namespace video {
 
   constexpr int VIDEO_FORMAT_COUNT = format_h263p + 1;  ///< Number of supported wire codec identifiers.
 
+  /**
+   * @brief Capture displays available to the active encoder.
+   */
   struct display_list_t {
-    std::vector<std::string> names;
-    int current_index;
+    std::vector<std::string> names;  ///< Capture display names in enumeration order.
+    int current_index;  ///< Index of the display being captured, or -1 when unknown.
   };
 
-  /** Enumerate displays compatible with the active encoder. */
+  /**
+   * @brief Enumerate displays compatible with the active encoder.
+   * @return Display names and the index of the display being captured.
+   */
   display_list_t get_display_list();
 
-  /** Validate and enqueue a live display switch. */
+  /**
+   * @brief Validate and enqueue a live display switch.
+   * @param display_index Zero-based index into get_display_list().
+   * @return True when the index is valid and the switch was requested.
+   */
   bool switch_display(int display_index);
 
   /**

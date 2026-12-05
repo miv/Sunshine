@@ -176,9 +176,7 @@ namespace stream {
 
     std::memcpy(&input_header, packet.data(), sizeof(input_header));
     std::memcpy(&chunk_header, packet.data() + sizeof(input_header), sizeof(chunk_header));
-    if (sizeof(input_header.size) + util::endian::big(input_header.size) != packet.size() ||
-        util::endian::little(input_header.magic) != SS_CLIPBOARD_IMAGE_CHUNK_EVENT_MAGIC ||
-        chunk_header.format != SS_CLIPBOARD_IMAGE_FORMAT_PNG) {
+    if (sizeof(input_header.size) + util::endian::big(input_header.size) != packet.size() || util::endian::little(input_header.magic) != SS_CLIPBOARD_IMAGE_CHUNK_EVENT_MAGIC || chunk_header.format != SS_CLIPBOARD_IMAGE_FORMAT_PNG) {
       return std::nullopt;
     }
 
@@ -188,8 +186,7 @@ namespace stream {
       util::endian::little(chunk_header.offset),
       packet.substr(headers_size),
     };
-    if (chunk.total_length > LI_CLIPBOARD_IMAGE_MAX_SIZE || chunk.offset > chunk.total_length ||
-        chunk.data.size() > chunk.total_length - chunk.offset) {
+    if (chunk.total_length > LI_CLIPBOARD_IMAGE_MAX_SIZE || chunk.offset > chunk.total_length || chunk.data.size() > chunk.total_length - chunk.offset) {
       return std::nullopt;
     }
     return chunk;
@@ -1167,6 +1164,19 @@ namespace stream {
   }
 
   /**
+   * @brief Check whether a client can receive a gamepad feedback message.
+   * @details Remote-desktop clients reuse control type 0x5504 for clipboard text, so a player LED
+   * update would overwrite their clipboard instead of lighting a controller.
+   *
+   * @param type Feedback message type.
+   * @param client_feature_flags Feature flags the client sent in its RTSP announce.
+   * @return True when the message can be sent.
+   */
+  bool client_accepts_feedback(platf::gamepad_feedback_e type, int client_feature_flags) {
+    return type != platf::gamepad_feedback_e::set_player_leds || !(client_feature_flags & ML_FF_CLIPBOARD_SYNC);
+  }
+
+  /**
    * @brief Pass gamepad feedback data back to the client.
    * @param session The session object.
    * @param msg The message to pass.
@@ -1179,9 +1189,7 @@ namespace stream {
       return -1;
     }
 
-    // Remote-desktop clients reuse 0x5504 for clipboard text, so a player LED update
-    // would overwrite their clipboard instead of lighting a controller.
-    if (msg.type == platf::gamepad_feedback_e::set_player_leds && (session->config.mlFeatureFlags & ML_FF_CLIPBOARD_SYNC)) {
+    if (!client_accepts_feedback(msg.type, session->config.mlFeatureFlags)) {
       return 0;
     }
 
@@ -1433,6 +1441,11 @@ namespace stream {
     return false;
   }
 
+  /**
+   * @brief Send the capture display list to a client that supports live display switching.
+   * @param session Session whose client receives the list.
+   * @return 0 when sent, -1 when the client is not ready, unsupported, or the send failed.
+   */
   int send_host_display_list(session_t *session) {
     if (!session->control.peer || !(session->config.mlFeatureFlags & ML_FF_LIVE_DISPLAY_SWITCH)) {
       return -1;

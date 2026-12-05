@@ -38,6 +38,7 @@ namespace stream {
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
+  bool client_accepts_feedback(platf::gamepad_feedback_e type, int client_feature_flags);
 
   namespace fec {
     /**
@@ -57,6 +58,15 @@ TEST(StreamFecTests, PreservesVideoShardLimits) {
   EXPECT_EQ(stream::fec::max_data_shards(0), 255);
   EXPECT_EQ(stream::fec::max_data_shards(20), 212);
   EXPECT_EQ(stream::fec::max_data_shards(100), 127);
+}
+
+TEST(StreamFeedbackTests, WithholdsPlayerLedsFromClipboardClients) {
+  using enum platf::gamepad_feedback_e;
+
+  EXPECT_TRUE(stream::client_accepts_feedback(set_player_leds, 0));
+  EXPECT_FALSE(stream::client_accepts_feedback(set_player_leds, ML_FF_CLIPBOARD_SYNC));
+  EXPECT_TRUE(stream::client_accepts_feedback(rumble, ML_FF_CLIPBOARD_SYNC));
+  EXPECT_TRUE(stream::client_accepts_feedback(set_rgb_led, ML_FF_CLIPBOARD_SYNC));
 }
 
 /**

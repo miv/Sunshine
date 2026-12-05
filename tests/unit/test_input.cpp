@@ -207,6 +207,27 @@ TEST(InputPacketValidationTest, ValidatesUnicodePacketBoundsWithoutOverflow) {
   EXPECT_FALSE(input::testing::is_valid_input_packet(truncated_text));
 }
 
+TEST(InputPacketValidationTest, ValidatesClipboardTextPacketBounds) {
+  constexpr std::uint32_t maximum_declared_size = sizeof(std::uint32_t) + 60 * 1024;
+  const auto maximum_packet = make_input_packet(
+    SS_CLIPBOARD_TEXT_EVENT_MAGIC,
+    maximum_declared_size,
+    sizeof(std::uint32_t) + maximum_declared_size
+  );
+  EXPECT_TRUE(input::testing::is_valid_input_packet(maximum_packet));
+
+  const auto oversized_text = make_input_packet(
+    SS_CLIPBOARD_TEXT_EVENT_MAGIC,
+    maximum_declared_size + 1,
+    sizeof(std::uint32_t) + maximum_declared_size + 1
+  );
+  EXPECT_FALSE(input::testing::is_valid_input_packet(oversized_text));
+
+  // Unlike fixed-size packets, clipboard packets must match their declared size exactly.
+  const auto trailing_bytes = make_input_packet(SS_CLIPBOARD_TEXT_EVENT_MAGIC, sizeof(std::uint32_t) + 3, sizeof(NV_INPUT_HEADER) + 4);
+  EXPECT_FALSE(input::testing::is_valid_input_packet(trailing_bytes));
+}
+
 TEST(InputPacketValidationTest, EnforcesEveryFixedPacketSize) {
   constexpr std::array packet_specs {
     input_packet_spec_t {MOUSE_MOVE_REL_MAGIC_GEN5, sizeof(NV_REL_MOUSE_MOVE_PACKET)},

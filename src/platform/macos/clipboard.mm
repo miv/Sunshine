@@ -27,7 +27,7 @@ namespace platf {
       if (!png) {
         NSData *tiff = [pasteboard dataForType:NSPasteboardTypeTIFF];
         NSBitmapImageRep *rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
-        png = rep ? [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
+        png = rep ? [rep representationUsingType:NSBitmapImageFileTypePNG properties:@ {}] : nil;
       }
       if (!png || png.length == 0 || png.length > max_size) {
         return std::nullopt;
