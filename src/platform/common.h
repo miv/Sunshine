@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 // lib includes
 #include <boost/core/noncopyable.hpp>
@@ -414,7 +415,43 @@ namespace platf {
      * @brief Capability bit indicating controller touchpad and motion support.
      */
     constexpr caps_t controller_touch = 0x02;  // Controller touch and motion events
+    /**
+     * @brief Capability bit indicating bidirectional UTF-8 clipboard synchronization support.
+     */
+    constexpr caps_t clipboard_sync = 0x04;
+    /**
+     * @brief Capability bit indicating host keyboard layout synchronization support.
+     */
+    constexpr caps_t keyboard_layout_sync = 0x20;
+    /**
+     * @brief Capability bit indicating active-window display detection support.
+     */
+    constexpr caps_t active_window_display = 0x40;
+    /**
+     * @brief Capability bit indicating PNG clipboard image synchronization support.
+     */
+    constexpr caps_t clipboard_image_sync = 0x100;
+    static_assert(clipboard_image_sync == LI_FF_CLIPBOARD_IMAGE_SYNC);
   };  // namespace platform_caps
+
+  /**
+   * @brief Cross-platform keyboard layout identity received from Moonlight.
+   */
+  struct keyboard_layout_t {
+    std::uint8_t platform {};  ///< LI_KEYBOARD_LAYOUT_PLATFORM_* source platform.
+    std::string language;  ///< BCP-47 language tag used for cross-platform matching.
+    std::string id;  ///< Platform-specific identifier used for exact same-platform matching.
+  };
+
+  /**
+   * @brief Score an installed layout candidate against a client layout request.
+   *
+   * Exact native IDs win, followed by exact BCP-47 tags and then matching primary languages.
+   * @param requested Layout requested by Moonlight.
+   * @param candidate Installed host layout candidate.
+   * @return A non-negative match score, or -1 when the candidate is incompatible.
+   */
+  int keyboard_layout_match_score(const keyboard_layout_t &requested, const keyboard_layout_t &candidate);
 
   /**
    * @brief Button and axis state received for a virtual gamepad.
@@ -999,6 +1036,13 @@ namespace platf {
   std::vector<std::string> display_names(mem_type_e hwdevice_type);
 
   /**
+   * @brief Get the capture display name containing the foreground window.
+   *
+   * @return Display name accepted by display(), or no value when unavailable.
+   */
+  std::optional<std::string> active_window_display_name();
+
+  /**
    * @brief Check if GPUs/drivers have changed since the last call to this function.
    * @return `true` if a change has occurred or if it is unknown whether a change occurred.
    */
@@ -1241,6 +1285,15 @@ namespace platf {
    * @param y Vertical absolute coordinate from the client.
    */
   void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
+
+  /**
+   * @brief Update the display that should receive mouse input.
+   * @param input Platform input backend to update.
+   * @param touch_port Viewport metadata for the display currently being captured.
+   *
+   * Platforms without display-scoped pointer injection may implement this as a no-op.
+   */
+  void set_active_display(input_t &input, const touch_port_t &touch_port);
   /**
    * @brief Press or release a virtual mouse button.
    *
@@ -1282,6 +1335,13 @@ namespace platf {
    * @param size Number of bytes or elements requested.
    */
   void unicode(input_t &input, const char *utf8, int size);
+
+  /**
+   * @brief Select the nearest installed host keyboard layout for a client request.
+   * @param layout Cross-platform layout descriptor supplied by Moonlight.
+   * @return True when a matching host layout was selected.
+   */
+  bool set_keyboard_layout(const keyboard_layout_t &layout);
 
   /**
    * @brief Per-client input context allocated by a platform backend.
@@ -1363,6 +1423,55 @@ namespace platf {
    * @return Capability flags.
    */
   platform_caps::caps_t get_capabilities();
+
+  /**
+   * @brief Read UTF-8 text from the system clipboard.
+   * @return Clipboard text, or no value when clipboard access is unavailable.
+   */
+  std::optional<std::string> get_clipboard_text();
+
+  /**
+   * @brief Replace the system clipboard with UTF-8 text.
+   * @param text UTF-8 text to publish.
+   * @return True when the clipboard was updated successfully.
+   */
+  bool set_clipboard_text(const std::string &text);
+
+#ifdef __APPLE__
+  /**
+   * @brief Get a counter that changes whenever any application modifies the clipboard.
+   * @return Change counter, or no value when the platform cannot report changes.
+   */
+  std::optional<std::uint64_t> clipboard_change_count();
+
+  /**
+   * @brief Read the clipboard image as PNG, converting other image formats if needed.
+   * @param max_size Largest PNG size to return.
+   * @return PNG bytes, or no value when there is no image or it exceeds max_size.
+   */
+  std::optional<std::string> get_clipboard_image_png(std::size_t max_size);
+
+  /**
+   * @brief Replace the system clipboard with a PNG image.
+   * @param png PNG bytes to publish.
+   * @return True when the clipboard was updated successfully.
+   */
+  bool set_clipboard_image_png(const std::string &png);
+#else
+  // Clipboard image sync is only implemented on macOS; platform_caps::clipboard_image_sync
+  // is never advertised elsewhere, so these are unreachable there.
+  inline std::optional<std::uint64_t> clipboard_change_count() {
+    return std::nullopt;
+  }
+
+  inline std::optional<std::string> get_clipboard_image_png(std::size_t) {
+    return std::nullopt;
+  }
+
+  inline bool set_clipboard_image_png(const std::string &) {
+    return false;
+  }
+#endif
 
   constexpr auto SERVICE_NAME = "Sunshine";  ///< mDNS service instance name advertised for GameStream discovery.
   constexpr auto SERVICE_TYPE = "_nvstream._tcp";  ///< mDNS service type advertised for GameStream discovery.

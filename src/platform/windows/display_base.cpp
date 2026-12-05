@@ -1130,6 +1130,26 @@ namespace platf {
     return display_names;
   }
 
+  std::optional<std::string> active_window_display_name() {
+    const HWND foreground_window = GetForegroundWindow();
+    if (!foreground_window) {
+      return std::nullopt;
+    }
+
+    const HMONITOR monitor = MonitorFromWindow(foreground_window, MONITOR_DEFAULTTONEAREST);
+    if (!monitor) {
+      return std::nullopt;
+    }
+
+    MONITORINFOEXW monitor_info {};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!GetMonitorInfoW(monitor, &monitor_info)) {
+      return std::nullopt;
+    }
+
+    return utf_utils::to_utf8(monitor_info.szDevice);
+  }
+
   /**
    * @brief Check whether DXGI reports that adapter or driver enumeration is stale.
    *

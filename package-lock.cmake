@@ -82,13 +82,13 @@ CPMDeclarePackage(libvirtualhid
         GIT_SUBMODULES_RECURSE FALSE
 )
 
-# moonlight-common-c
-# renovate: datasource=git-refs depName=moonlight-stream/moonlight-common-c
+# moonlight-common-c (miv protocol fork with the remote-desktop extensions, see docs/adr/0001)
+# renovate: datasource=git-refs depName=miv/moonlight-common-c
 # ref=master
-set(MOONLIGHT_COMMON_C_COMMIT b4ee1cea3d19e13c0b37c26585e6b1ee174effcb)
+set(MOONLIGHT_COMMON_C_COMMIT d88f9ff2b20db107b5acb7b66e69a2ca413ad1dc)
 CPMDeclarePackage(moonlight-common-c
         NAME moonlight-common-c
-        GIT_REPOSITORY https://github.com/moonlight-stream/moonlight-common-c.git
+        GIT_REPOSITORY https://github.com/miv/moonlight-common-c.git
         GIT_TAG ${MOONLIGHT_COMMON_C_COMMIT}
         GIT_SUBMODULES enet nanors
         DOWNLOAD_ONLY YES

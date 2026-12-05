@@ -3,12 +3,12 @@
     "type": "git",
     "x-renovate": {
       "datasource": "git-refs",
-      "depName": "moonlight-stream/moonlight-common-c",
+      "depName": "miv/moonlight-common-c",
       "versioning": "exact",
       "ref": "master"
     },
-    "url": "https://github.com/moonlight-stream/moonlight-common-c.git",
-    "commit": "b4ee1cea3d19e13c0b37c26585e6b1ee174effcb",
+    "url": "https://github.com/miv/moonlight-common-c.git",
+    "commit": "d88f9ff2b20db107b5acb7b66e69a2ca413ad1dc",
     "dest": "flatpak-cpm/moonlight-common-c"
   }
 ]

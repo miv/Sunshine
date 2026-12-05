@@ -18,6 +18,8 @@
 #include <Windows.h>
 
 // standard includes
+#include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -34,6 +36,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/virtualhid_input.h"
+#include "utf_utils.h"
 
 namespace platf {
   using namespace std::literals;
@@ -661,6 +664,77 @@ namespace platf {
 
   virtualhid::client_context_t &virtualhid::get_client_context(client_input_t *input) {
     return static_cast<client_input_raw_t *>(input)->virtualhid;
+  }
+
+  /**
+   * @brief Describe a Windows keyboard layout using a BCP-47 tag and KLID.
+   * @param layout Windows keyboard layout handle.
+   * @return Cross-platform layout descriptor, or an invalid descriptor on failure.
+   */
+  keyboard_layout_t describe_keyboard_layout(HKL layout) {
+    wchar_t locale_name[LOCALE_NAME_MAX_LENGTH] = {};
+    const LANGID language_id = LOWORD(reinterpret_cast<ULONG_PTR>(layout));
+    if (LCIDToLocaleName(MAKELCID(language_id, SORT_DEFAULT), locale_name, LOCALE_NAME_MAX_LENGTH, 0) == 0) {
+      return {};
+    }
+
+    char layout_id[9] = {};
+    std::snprintf(layout_id, sizeof(layout_id), "%08lX", static_cast<unsigned long>(reinterpret_cast<ULONG_PTR>(layout) & 0xFFFFFFFFUL));
+    return {
+      LI_KEYBOARD_LAYOUT_PLATFORM_WINDOWS,
+      utf_utils::to_utf8(std::wstring {locale_name}),
+      layout_id,
+    };
+  }
+
+  /**
+   * @brief Activate a keyboard layout for the foreground application.
+   * @param layout Windows keyboard layout handle to activate.
+   * @return True when the request was delivered or activated locally.
+   */
+  bool activate_keyboard_layout(HKL layout) {
+    if (HWND foreground = GetForegroundWindow()) {
+      DWORD_PTR result = 0;
+      if (SendMessageTimeoutW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout), SMTO_ABORTIFHUNG, 250, &result) != 0) {
+        return true;
+      }
+    }
+
+    ActivateKeyboardLayout(layout, 0);
+    return GetKeyboardLayout(0) == layout;
+  }
+
+  bool set_keyboard_layout(const keyboard_layout_t &requested) {
+    HKL best_layout = nullptr;
+    int best_score = -1;
+
+    if (requested.platform == LI_KEYBOARD_LAYOUT_PLATFORM_WINDOWS && !requested.id.empty()) {
+      const std::wstring layout_id = utf_utils::from_utf8(requested.id);
+      if (!layout_id.empty()) {
+        HKL exact_layout = LoadKeyboardLayoutW(layout_id.c_str(), KLF_NOTELLSHELL);
+        if (exact_layout) {
+          auto exact_descriptor = describe_keyboard_layout(exact_layout);
+          exact_descriptor.id = requested.id;
+          best_layout = exact_layout;
+          best_score = keyboard_layout_match_score(requested, exact_descriptor);
+        }
+      }
+    }
+
+    const int layout_count = GetKeyboardLayoutList(0, nullptr);
+    std::vector<HKL> layouts(static_cast<std::size_t>(std::max(layout_count, 0)));
+    if (layout_count > 0) {
+      GetKeyboardLayoutList(layout_count, layouts.data());
+    }
+    for (HKL candidate_layout : layouts) {
+      const int score = keyboard_layout_match_score(requested, describe_keyboard_layout(candidate_layout));
+      if (score > best_score) {
+        best_score = score;
+        best_layout = candidate_layout;
+      }
+    }
+
+    return best_layout && best_score >= 0 && activate_keyboard_layout(best_layout);
   }
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
@@ -1328,7 +1402,9 @@ namespace platf {
    * @return Capability flags.
    */
   platform_caps::caps_t get_capabilities() {
-    platform_caps::caps_t caps = 0;
+    platform_caps::caps_t caps = platform_caps::clipboard_sync |
+                                 platform_caps::keyboard_layout_sync |
+                                 platform_caps::active_window_display;
 
     if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && virtualhid::configured_gamepad_supports_controller_extensions()) {
       caps |= platform_caps::controller_touch;
@@ -1347,5 +1423,62 @@ namespace platf {
     }
 
     return caps;
+  }
+
+  std::optional<std::string> get_clipboard_text() {
+    if (!OpenClipboard(nullptr)) {
+      return std::nullopt;
+    }
+
+    const HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+    if (!handle) {
+      CloseClipboard();
+      return std::nullopt;
+    }
+
+    const auto *wide_text = static_cast<const wchar_t *>(GlobalLock(handle));
+    if (!wide_text) {
+      CloseClipboard();
+      return std::nullopt;
+    }
+
+    std::string text = utf_utils::to_utf8(std::wstring {wide_text});
+    GlobalUnlock(handle);
+    CloseClipboard();
+    return text;
+  }
+
+  bool set_clipboard_text(const std::string &text) {
+    const std::wstring wide_text = utf_utils::from_utf8(text);
+    if (!text.empty() && wide_text.empty()) {
+      return false;
+    }
+
+    const SIZE_T size = (wide_text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (!handle) {
+      return false;
+    }
+
+    auto *buffer = static_cast<wchar_t *>(GlobalLock(handle));
+    if (!buffer) {
+      GlobalFree(handle);
+      return false;
+    }
+    std::copy(wide_text.begin(), wide_text.end(), buffer);
+    buffer[wide_text.size()] = L'\0';
+    GlobalUnlock(handle);
+
+    if (!OpenClipboard(nullptr)) {
+      GlobalFree(handle);
+      return false;
+    }
+
+    const bool succeeded = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle);
+    CloseClipboard();
+    if (!succeeded) {
+      GlobalFree(handle);
+    }
+    return succeeded;
   }
 }  // namespace platf

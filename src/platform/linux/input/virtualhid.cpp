@@ -5,6 +5,8 @@
 
 // standard includes
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 
 // platform includes
@@ -33,6 +35,18 @@ namespace platf {
     }
 
     return caps;
+  }
+
+  bool set_keyboard_layout(const keyboard_layout_t &) {
+    return false;
+  }
+
+  std::optional<std::string> get_clipboard_text() {
+    return std::nullopt;
+  }
+
+  bool set_clipboard_text(const std::string &) {
+    return false;
   }
 
   std::optional<util::point_t> get_mouse_loc(input_t & /*input*/) {

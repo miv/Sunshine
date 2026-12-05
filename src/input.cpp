@@ -11,6 +11,7 @@ extern "C" {
 // standard includes
 #include <algorithm>
 #include <bitset>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -48,6 +49,37 @@ using namespace std::literals;
 namespace input {
 
   constexpr auto MAX_GAMEPADS = std::min((std::size_t) platf::MAX_GAMEPADS, sizeof(std::int16_t) * 8);  ///< Maximum gamepads representable by the active gamepad mask.
+  constexpr std::size_t CLIPBOARD_TEXT_MAX_SIZE = 60 * 1024;  ///< Largest UTF-8 clipboard payload accepted from a client.
+
+  std::optional<platf::keyboard_layout_t> parse_keyboard_layout_packet(std::string_view packet) {
+    constexpr std::size_t fixed_size = offsetof(SS_KEYBOARD_LAYOUT_PACKET, data);
+    if (packet.size() < fixed_size) {
+      return std::nullopt;
+    }
+
+    const auto *layout_packet = reinterpret_cast<const SS_KEYBOARD_LAYOUT_PACKET *>(packet.data());
+    const std::size_t declared_size = sizeof(layout_packet->header.size) + util::endian::big(layout_packet->header.size);
+    const std::size_t language_length = layout_packet->languageLength;
+    const std::size_t layout_id_length = util::endian::little(layout_packet->layoutIdLength);
+    if (util::endian::little(layout_packet->header.magic) != SS_KEYBOARD_LAYOUT_EVENT_MAGIC || declared_size != packet.size() || language_length == 0 || language_length > SS_KEYBOARD_LAYOUT_LANGUAGE_MAX_COUNT || layout_id_length > SS_KEYBOARD_LAYOUT_ID_MAX_COUNT || fixed_size + language_length + layout_id_length != packet.size()) {
+      return std::nullopt;
+    }
+
+    const std::string_view language {layout_packet->data, language_length};
+    if (!std::ranges::all_of(language, [](char character) {
+          const auto byte = static_cast<unsigned char>(character);
+          return std::isalnum(byte) || character == '-' || character == '_';
+        })) {
+      return std::nullopt;
+    }
+
+    return platf::keyboard_layout_t {
+      layout_packet->platform,
+      std::string {language},
+      std::string {layout_packet->data + language_length, layout_id_length},
+    };
+  }
+
 /**
  * @def DISABLE_LEFT_BUTTON_DELAY
  * @brief Macro for DISABLE LEFT BUTTON DELAY.
@@ -717,6 +749,9 @@ namespace input {
       case UTF8_TEXT_EVENT_MAGIC:
         print((PNV_UNICODE_PACKET) payload);
         break;
+      case SS_CLIPBOARD_TEXT_EVENT_MAGIC:
+        BOOST_LOG(debug) << "Clipboard text packet received (content omitted)"sv;
+        break;
       case MULTI_CONTROLLER_MAGIC_GEN5:
         print((PNV_MULTI_CONTROLLER_PACKET) payload);
         break;
@@ -743,13 +778,16 @@ namespace input {
 
   /**
    * @brief Consume the latest streamed-display geometry for an input session.
+   * @details Every published geometry is forwarded to the platform backend so it can retarget
+   * input to the display that is now being streamed.
    *
    * @param input Input session receiving the geometry.
    */
   void refresh_touch_port(std::shared_ptr<input_t> &input) {
     auto &touch_port_event = input->touch_port_event;
-    if (touch_port_event->peek()) {
+    while (touch_port_event->peek()) {
       input->touch_port = *touch_port_event->pop();
+      platf::set_active_display(platf_input, input->touch_port);
     }
   }
 
@@ -1428,6 +1466,22 @@ namespace input {
   }
 
   /**
+   * @brief Replace the host clipboard with UTF-8 text received from a client.
+   * @param packet Clipboard text packet being processed.
+   */
+  void passthrough_clipboard(const NV_UNICODE_PACKET *packet) {
+    const int size = util::endian::big(packet->header.size) - sizeof(packet->header.magic);
+    if (size < 0 || static_cast<std::size_t>(size) > CLIPBOARD_TEXT_MAX_SIZE) {
+      BOOST_LOG(warning) << "Ignoring invalid clipboard text packet length: "sv << size;
+      return;
+    }
+
+    if (!platf::set_clipboard_text(std::string {packet->text, static_cast<std::size_t>(size)})) {
+      BOOST_LOG(debug) << "Unable to update host clipboard"sv;
+    }
+  }
+
+  /**
    * @brief Called to pass a controller arrival message to the platform backend.
    * @param input The input context pointer.
    * @param packet The controller arrival packet.
@@ -1846,6 +1900,8 @@ namespace input {
         return validate_fixed_input_packet<NV_KEYBOARD_PACKET>(packet, declared_size);
       case UTF8_TEXT_EVENT_MAGIC:
         return declared_size - sizeof(header.magic) <= UTF8_TEXT_EVENT_MAX_COUNT;
+      case SS_CLIPBOARD_TEXT_EVENT_MAGIC:
+        return declared_size + sizeof(header.size) == packet.size() && declared_size - sizeof(header.magic) <= CLIPBOARD_TEXT_MAX_SIZE;
       case MULTI_CONTROLLER_MAGIC_GEN5:
         return validate_fixed_input_packet<NV_MULTI_CONTROLLER_PACKET>(packet, declared_size);
       case SS_TOUCH_MAGIC:
@@ -2221,6 +2277,11 @@ namespace input {
       }
     }
 
+    // Capture reinitialization publishes a new touch port. Apply it before any
+    // queued event (including relative mouse movement) so platform backends can
+    // retarget input to the display that is now being streamed.
+    refresh_touch_port(input);
+
     // Print the final input packet
     input::print(payload);
 
@@ -2254,6 +2315,9 @@ namespace input {
         break;
       case UTF8_TEXT_EVENT_MAGIC:
         passthrough(static_cast<const NV_UNICODE_PACKET *>(static_cast<const void *>(payload)));
+        break;
+      case SS_CLIPBOARD_TEXT_EVENT_MAGIC:
+        passthrough_clipboard((PNV_UNICODE_PACKET) payload);
         break;
       case MULTI_CONTROLLER_MAGIC_GEN5:
         passthrough(input, (PNV_MULTI_CONTROLLER_PACKET) payload);

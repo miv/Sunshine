@@ -4,10 +4,13 @@
  */
 
 // standard includes
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 #include <queue>
 #include <utility>
@@ -51,8 +54,10 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_CLIPBOARD_TEXT = 17;  ///< Control-stream message index for clipboard text.
+constexpr std::size_t MAX_CLIPBOARD_TEXT_SIZE = 60 * 1024;  ///< Maximum UTF-8 clipboard payload that fits encrypted control packets.
 
-static const std::array<short, 17> packetTypes = {
+static const std::array<short, 18> packetTypes = {
   0x0305,  // Start A
   0x0307,  // Start B
   0x0301,  // Invalidate reference frames
@@ -70,6 +75,7 @@ static const std::array<short, 17> packetTypes = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x5504,  // Clipboard text (remote-desktop extension; same wire type as player LEDs)
 };
 
 namespace asio = boost::asio;
@@ -81,6 +87,135 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace stream {
+
+  std::optional<video::config_t> make_adaptive_video_config(const config_t &config, std::string_view payload) {
+    if (payload.size() != sizeof(SS_ADAPTIVE_STREAM_CONFIG) || config.configuredBitrateKbps <= 0) {
+      return std::nullopt;
+    }
+
+    SS_ADAPTIVE_STREAM_CONFIG request;
+    std::memcpy(&request, payload.data(), sizeof(request));
+    const auto requestedBitrate = util::endian::little(request.bitrateKbps);
+    const auto requestedWidth = util::endian::little(request.width);
+    const auto requestedHeight = util::endian::little(request.height);
+
+    if (requestedBitrate < 500 || requestedBitrate > (uint32_t) config.configuredBitrateKbps || requestedWidth < 320 || requestedHeight < 180 || requestedWidth > (uint32_t) config.monitor.width || requestedHeight > (uint32_t) config.monitor.height || (requestedWidth & 1) || (requestedHeight & 1)) {
+      return std::nullopt;
+    }
+
+    auto nextConfig = config.monitor;
+    nextConfig.width = requestedWidth;
+    nextConfig.height = requestedHeight;
+    nextConfig.bitrate = (int) std::max<std::int64_t>(
+      500,
+      (std::int64_t) requestedBitrate * config.monitor.bitrate / config.configuredBitrateKbps
+    );
+    return nextConfig;
+  }
+
+  std::string make_host_display_list_payload(const std::vector<std::string> &display_names, int current_display) {
+    if (display_names.size() > UINT16_MAX) {
+      return {};
+    }
+
+    std::size_t payload_size = sizeof(std::uint16_t) * 2;
+    for (const auto &name : display_names) {
+      if (name.size() > UINT16_MAX || payload_size + sizeof(std::uint16_t) + name.size() > 16 * 1024) {
+        return {};
+      }
+      payload_size += sizeof(std::uint16_t) + name.size();
+    }
+
+    std::string payload(payload_size, '\0');
+    auto *cursor = reinterpret_cast<std::uint8_t *>(payload.data());
+    const std::uint16_t selected = current_display >= 0 && current_display < static_cast<int>(display_names.size()) ?
+                                     static_cast<std::uint16_t>(current_display) :
+                                     std::numeric_limits<std::uint16_t>::max();
+    const auto selected_le = util::endian::little(selected);
+    const auto count_le = util::endian::little(static_cast<std::uint16_t>(display_names.size()));
+    std::memcpy(cursor, &selected_le, sizeof(selected_le));
+    cursor += sizeof(selected_le);
+    std::memcpy(cursor, &count_le, sizeof(count_le));
+    cursor += sizeof(count_le);
+    for (const auto &name : display_names) {
+      const auto length_le = util::endian::little(static_cast<std::uint16_t>(name.size()));
+      std::memcpy(cursor, &length_le, sizeof(length_le));
+      cursor += sizeof(length_le);
+      std::memcpy(cursor, name.data(), name.size());
+      cursor += name.size();
+    }
+    return payload;
+  }
+
+  std::optional<std::uint16_t> parse_host_display_switch(std::string_view payload, std::size_t display_count) {
+    if (payload.size() != sizeof(std::uint16_t)) {
+      return std::nullopt;
+    }
+    std::uint16_t index;
+    std::memcpy(&index, payload.data(), sizeof(index));
+    index = util::endian::little(index);
+    return index < display_count ? std::optional<std::uint16_t>(index) : std::nullopt;
+  }
+
+  std::optional<bool> parse_video_pause(std::string_view payload) {
+    if (payload.size() != sizeof(std::uint8_t)) {
+      return std::nullopt;
+    }
+
+    const auto state = static_cast<std::uint8_t>(payload.front());
+    return state <= 1 ? std::optional<bool>(state != 0) : std::nullopt;
+  }
+
+  std::optional<clipboard_image_chunk_t> parse_clipboard_image_chunk(const std::string_view packet) {
+    NV_INPUT_HEADER input_header;
+    SS_CLIPBOARD_IMAGE_CHUNK_HEADER chunk_header;
+    constexpr auto headers_size = sizeof(input_header) + sizeof(chunk_header);
+    if (packet.size() <= headers_size || packet.size() > headers_size + SS_CLIPBOARD_IMAGE_CHUNK_MAX_DATA) {
+      return std::nullopt;
+    }
+
+    std::memcpy(&input_header, packet.data(), sizeof(input_header));
+    std::memcpy(&chunk_header, packet.data() + sizeof(input_header), sizeof(chunk_header));
+    if (sizeof(input_header.size) + util::endian::big(input_header.size) != packet.size() ||
+        util::endian::little(input_header.magic) != SS_CLIPBOARD_IMAGE_CHUNK_EVENT_MAGIC ||
+        chunk_header.format != SS_CLIPBOARD_IMAGE_FORMAT_PNG) {
+      return std::nullopt;
+    }
+
+    const clipboard_image_chunk_t chunk {
+      util::endian::little(chunk_header.transferId),
+      util::endian::little(chunk_header.totalLength),
+      util::endian::little(chunk_header.offset),
+      packet.substr(headers_size),
+    };
+    if (chunk.total_length > LI_CLIPBOARD_IMAGE_MAX_SIZE || chunk.offset > chunk.total_length ||
+        chunk.data.size() > chunk.total_length - chunk.offset) {
+      return std::nullopt;
+    }
+    return chunk;
+  }
+
+  std::optional<std::string> clipboard_image_assembler_t::add(const clipboard_image_chunk_t &chunk) {
+    if (chunk.offset == 0) {
+      _transfer_id = chunk.transfer_id;
+      _total_length = chunk.total_length;
+      _data.clear();
+      _data.reserve(chunk.total_length);
+    } else if (chunk.transfer_id != _transfer_id) {
+      // Remainder of an abandoned transfer
+      return std::nullopt;
+    } else if (_data.empty() || chunk.total_length != _total_length || chunk.offset != _data.size()) {
+      // A chunk was lost
+      _data = {};
+      return std::nullopt;
+    }
+
+    _data.append(chunk.data);
+    if (_data.size() < _total_length) {
+      return std::nullopt;
+    }
+    return std::exchange(_data, {});
+  }
 
   /**
    * @brief Enumerates supported socket options.
@@ -522,6 +657,9 @@ namespace stream {
       std::optional<crypto::cipher::gcm_t> cipher;  ///< Optional AES-GCM cipher for encrypted video packets.
       std::uint64_t gcm_iv_counter;  ///< Counter incorporated into video AES-GCM initialization vectors.
 
+      std::atomic_bool paused {false};  ///< Whether encoded video frames should be withheld from the client.
+      std::atomic_bool resume_requires_idr {false};  ///< Whether packets must be dropped until an IDR frame arrives.
+
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
 
@@ -558,6 +696,13 @@ namespace stream {
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
+      std::optional<std::string> clipboard_focus_snapshot;  ///< Host clipboard captured when Moonlight gained focus.
+      bool clipboard_focus_tracking {};  ///< Whether a focus interval is currently being tracked.
+      std::optional<std::uint64_t> clipboard_focus_change_count;  ///< Clipboard change count captured with the focus snapshot.
+      clipboard_image_assembler_t clipboard_image_incoming;  ///< Image being received from Moonlight.
+      std::string clipboard_image_outgoing;  ///< PNG being sent to Moonlight; empty when idle.
+      std::size_t clipboard_image_outgoing_offset {};  ///< Bytes of clipboard_image_outgoing already sent.
+      std::uint32_t clipboard_image_outgoing_id {};  ///< Transfer ID of clipboard_image_outgoing.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
@@ -1034,6 +1179,12 @@ namespace stream {
       return -1;
     }
 
+    // Remote-desktop clients reuse 0x5504 for clipboard text, so a player LED update
+    // would overwrite their clipboard instead of lighting a controller.
+    if (msg.type == platf::gamepad_feedback_e::set_player_leds && (session->config.mlFeatureFlags & ML_FF_CLIPBOARD_SYNC)) {
+      return 0;
+    }
+
     std::string payload;
     if (msg.type == platf::gamepad_feedback_e::rumble) {
       control_rumble_t plaintext;
@@ -1185,6 +1336,260 @@ namespace stream {
   }
 
   /**
+   * @brief Send UTF-8 clipboard text to a compatible Moonlight client.
+   * @param session Active streaming session.
+   * @param text Clipboard text to publish.
+   * @return 0 on success; nonzero when the message cannot be sent.
+   */
+  int send_clipboard_text(session_t *session, const std::string_view text) {
+    if (!session->control.peer || !(session->config.mlFeatureFlags & ML_FF_CLIPBOARD_SYNC) || text.size() > MAX_CLIPBOARD_TEXT_SIZE) {
+      return -1;
+    }
+
+    std::string plaintext(sizeof(control_header_v2) + text.size(), '\0');
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = util::endian::little<std::uint16_t>(packetTypes[IDX_CLIPBOARD_TEXT]);
+    header->payloadLength = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(text.size()));
+    std::copy(text.begin(), text.end(), reinterpret_cast<char *>(header->payload()));
+
+    constexpr std::size_t max_plaintext_size = sizeof(control_header_v2) + MAX_CLIPBOARD_TEXT_SIZE;
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext_size) + crypto::cipher::tag_size>
+      encrypted_payload;
+    const auto payload = encode_control(session, plaintext, encrypted_payload);
+    if (payload.empty() || session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send clipboard text to Moonlight client"sv;
+      return -1;
+    }
+
+    return 0;
+  }
+
+  /**
+   * @brief Whether clipboard image sync was negotiated with this client.
+   * @param session Active streaming session.
+   * @return True when both sides support it.
+   */
+  bool clipboard_image_sync_enabled(const session_t *session) {
+    return (session->config.mlFeatureFlags & ML_FF_CLIPBOARD_SYNC) &&
+           (session->config.mlFeatureFlags & ML_FF_CLIPBOARD_IMAGE_SYNC) &&
+           (platf::get_capabilities() & platf::platform_caps::clipboard_image_sync);
+  }
+
+  /**
+   * @brief Send the next chunk of a pending clipboard image.
+   *
+   * A chunk is queued only after ENet has transmitted the previous one, so other
+   * control messages wait behind at most one chunk.
+   *
+   * @param session Active streaming session.
+   * @return True while chunks remain to be sent.
+   */
+  bool send_clipboard_image_chunk(session_t *session) {
+    auto &control = session->control;
+    if (control.clipboard_image_outgoing.empty()) {
+      return false;
+    }
+    if (!control.peer) {
+      control.clipboard_image_outgoing = {};
+      return false;
+    }
+    if (!enet_list_empty(&control.peer->outgoingCommands) || !enet_list_empty(&control.peer->outgoingSendReliableCommands)) {
+      return true;
+    }
+
+    const auto &image = control.clipboard_image_outgoing;
+    const auto length = std::min<std::size_t>(image.size() - control.clipboard_image_outgoing_offset, SS_CLIPBOARD_IMAGE_CHUNK_MAX_DATA);
+
+    SS_CLIPBOARD_IMAGE_CHUNK_HEADER chunk {};
+    chunk.transferId = util::endian::little(control.clipboard_image_outgoing_id);
+    chunk.totalLength = util::endian::little(static_cast<std::uint32_t>(image.size()));
+    chunk.offset = util::endian::little(static_cast<std::uint32_t>(control.clipboard_image_outgoing_offset));
+    chunk.format = SS_CLIPBOARD_IMAGE_FORMAT_PNG;
+
+    std::string plaintext(sizeof(control_header_v2) + sizeof(chunk) + length, '\0');
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = util::endian::little<std::uint16_t>(SS_CLIPBOARD_IMAGE_CHUNK_PTYPE);
+    header->payloadLength = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(sizeof(chunk) + length));
+    std::memcpy(header->payload(), &chunk, sizeof(chunk));
+    std::memcpy(header->payload() + sizeof(chunk), image.data() + control.clipboard_image_outgoing_offset, length);
+
+    constexpr std::size_t max_plaintext_size = sizeof(control_header_v2) + sizeof(chunk) + SS_CLIPBOARD_IMAGE_CHUNK_MAX_DATA;
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext_size) + crypto::cipher::tag_size>
+      encrypted_payload;
+    const auto payload = encode_control(session, plaintext, encrypted_payload);
+    if (payload.empty() || session->broadcast_ref->control_server.send(payload, control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send clipboard image to Moonlight client"sv;
+      control.clipboard_image_outgoing = {};
+      return false;
+    }
+
+    control.clipboard_image_outgoing_offset += length;
+    if (control.clipboard_image_outgoing_offset < image.size()) {
+      return true;
+    }
+
+    BOOST_LOG(info) << "Sent "sv << image.size() << " byte clipboard image to Moonlight client"sv;
+    control.clipboard_image_outgoing = {};
+    return false;
+  }
+
+  int send_host_display_list(session_t *session) {
+    if (!session->control.peer || !(session->config.mlFeatureFlags & ML_FF_LIVE_DISPLAY_SWITCH)) {
+      return -1;
+    }
+
+    const auto displays = video::get_display_list();
+    const auto display_payload = make_host_display_list_payload(displays.names, displays.current_index);
+    if (display_payload.empty() && !displays.names.empty()) {
+      return -1;
+    }
+
+    std::string plaintext(sizeof(control_header_v2) + display_payload.size(), '\0');
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = util::endian::little<std::uint16_t>(SS_HOST_DISPLAY_LIST_PTYPE);
+    header->payloadLength = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(display_payload.size()));
+    std::copy(display_payload.begin(), display_payload.end(), reinterpret_cast<char *>(header->payload()));
+
+    constexpr std::size_t max_plaintext_size = sizeof(control_header_v2) + 16 * 1024;
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext_size) + crypto::cipher::tag_size>
+      encrypted_payload;
+    const auto payload = encode_control(session, plaintext, encrypted_payload);
+    if (payload.empty() || session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send display list to Moonlight client"sv;
+      return -1;
+    }
+    return 0;
+  }
+
+  /**
+   * @brief Handle input packets that require synchronous host state updates.
+   * @param session Active streaming session.
+   * @param input_data Decrypted Moonlight input packet.
+   */
+  void handle_input_data(session_t *session, std::vector<std::uint8_t> &&input_data) {
+    if (input_data.size() >= sizeof(NV_INPUT_HEADER)) {
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(input_data.data());
+      const auto magic = util::endian::little(header->magic);
+      if (magic == SS_CLIPBOARD_TEXT_EVENT_MAGIC) {
+        const auto declared_size = sizeof(header->size) + util::endian::big(header->size);
+        if (declared_size != input_data.size() || declared_size > sizeof(NV_INPUT_HEADER) + MAX_CLIPBOARD_TEXT_SIZE) {
+          BOOST_LOG(warning) << "Ignoring malformed clipboard text packet"sv;
+          return;
+        }
+
+        if (!(session->config.mlFeatureFlags & ML_FF_CLIPBOARD_SYNC) || !(platf::get_capabilities() & platf::platform_caps::clipboard_sync)) {
+          return;
+        }
+
+        std::string clipboard_text {
+          reinterpret_cast<const char *>(input_data.data() + sizeof(NV_INPUT_HEADER)),
+          input_data.size() - sizeof(NV_INPUT_HEADER)
+        };
+        if (platf::set_clipboard_text(clipboard_text) && session->control.clipboard_focus_tracking) {
+          // A clipboard write originating from this client is not a remote change.
+          session->control.clipboard_focus_snapshot = std::move(clipboard_text);
+          session->control.clipboard_focus_change_count = platf::clipboard_change_count();
+        }
+        return;
+      }
+
+      if (magic == SS_CLIPBOARD_IMAGE_CHUNK_EVENT_MAGIC) {
+        if (!clipboard_image_sync_enabled(session)) {
+          return;
+        }
+
+        const auto chunk = parse_clipboard_image_chunk({reinterpret_cast<const char *>(input_data.data()), input_data.size()});
+        if (!chunk) {
+          BOOST_LOG(warning) << "Ignoring malformed clipboard image chunk"sv;
+          return;
+        }
+
+        const auto image = session->control.clipboard_image_incoming.add(*chunk);
+        if (!image) {
+          return;
+        }
+        if (!platf::set_clipboard_image_png(*image)) {
+          BOOST_LOG(warning) << "Unable to set "sv << image->size() << " byte clipboard image"sv;
+          return;
+        }
+
+        BOOST_LOG(info) << "Received "sv << image->size() << " byte clipboard image from Moonlight client"sv;
+        if (session->control.clipboard_focus_tracking) {
+          // A clipboard write originating from this client is not a remote change.
+          session->control.clipboard_focus_snapshot = platf::get_clipboard_text();
+          session->control.clipboard_focus_change_count = platf::clipboard_change_count();
+        }
+        return;
+      }
+
+      if (magic == SS_CLIPBOARD_FOCUS_EVENT_MAGIC) {
+        const auto declared_size = sizeof(header->size) + util::endian::big(header->size);
+        if (input_data.size() != sizeof(SS_CLIPBOARD_FOCUS_PACKET) || declared_size != input_data.size()) {
+          BOOST_LOG(warning) << "Ignoring malformed clipboard focus packet"sv;
+          return;
+        }
+
+        if (!(session->config.mlFeatureFlags & ML_FF_CLIPBOARD_SYNC) || !(platf::get_capabilities() & platf::platform_caps::clipboard_sync)) {
+          return;
+        }
+
+        const auto *focus_packet = reinterpret_cast<const SS_CLIPBOARD_FOCUS_PACKET *>(input_data.data());
+        if (focus_packet->focused > 1) {
+          BOOST_LOG(warning) << "Ignoring invalid clipboard focus state"sv;
+          return;
+        }
+        if (focus_packet->focused) {
+          session->control.clipboard_focus_snapshot = platf::get_clipboard_text();
+          session->control.clipboard_focus_change_count = platf::clipboard_change_count();
+          session->control.clipboard_focus_tracking = true;
+          BOOST_LOG(debug) << "Captured host clipboard state when Moonlight gained focus"sv;
+        } else {
+          if (!session->control.clipboard_focus_tracking) {
+            return;
+          }
+
+          session->control.clipboard_focus_tracking = false;
+          auto clipboard_text = platf::get_clipboard_text();
+          if (clipboard_text && clipboard_text->size() <= MAX_CLIPBOARD_TEXT_SIZE && clipboard_text != session->control.clipboard_focus_snapshot) {
+            send_clipboard_text(session, *clipboard_text);
+          } else if (clipboard_image_sync_enabled(session)) {
+            // No new text; the clipboard may hold an image copied on the host instead.
+            const auto change_count = platf::clipboard_change_count();
+            if (change_count && change_count != session->control.clipboard_focus_change_count) {
+              if (auto image = platf::get_clipboard_image_png(LI_CLIPBOARD_IMAGE_MAX_SIZE)) {
+                BOOST_LOG(info) << "Sending "sv << image->size() << " byte clipboard image to Moonlight client"sv;
+                session->control.clipboard_image_outgoing = std::move(*image);
+                session->control.clipboard_image_outgoing_offset = 0;
+                ++session->control.clipboard_image_outgoing_id;
+              }
+            }
+          }
+          session->control.clipboard_focus_snapshot.reset();
+          session->control.clipboard_focus_change_count.reset();
+        }
+        return;
+      }
+
+      if (magic == SS_KEYBOARD_LAYOUT_EVENT_MAGIC) {
+        const auto layout = input::parse_keyboard_layout_packet({reinterpret_cast<const char *>(input_data.data()), input_data.size()});
+        if (!layout) {
+          BOOST_LOG(warning) << "Ignoring malformed keyboard layout packet"sv;
+          return;
+        }
+        if (!(session->config.mlFeatureFlags & ML_FF_KEYBOARD_LAYOUT_SYNC) || !(platf::get_capabilities() & platf::platform_caps::keyboard_layout_sync)) {
+          return;
+        }
+        if (config::input.keyboard && !platf::set_keyboard_layout(*layout)) {
+          BOOST_LOG(warning) << "No compatible host keyboard layout found for "sv << layout->language;
+        }
+        return;
+      }
+    }
+
+    input::passthrough(session->input, std::move(input_data));
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1237,6 +1642,93 @@ namespace stream {
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
+    server->map(SS_ADAPTIVE_STREAM_CONFIG_PTYPE, [&](session_t *session, const std::string_view &payload) {
+      if (!(session->config.mlFeatureFlags & ML_FF_ADAPTIVE_BITRATE)) {
+        BOOST_LOG(warning) << "Ignoring adaptive quality request from a client that did not negotiate support"sv;
+        return;
+      }
+      auto nextConfig = make_adaptive_video_config(session->config, payload);
+      if (!nextConfig) {
+        BOOST_LOG(warning) << "Ignoring invalid adaptive quality request"sv;
+        return;
+      }
+
+      BOOST_LOG(info)
+        << "Applying adaptive stream quality: "sv
+        << nextConfig->width << 'x' << nextConfig->height << " at "sv
+        << nextConfig->bitrate << " kbps encoder bitrate"sv;
+      session->mail->event<video::config_t>(mail::video_config)->raise(*nextConfig);
+    });
+
+    server->map(SS_HOST_DISPLAY_LIST_PTYPE, [&](session_t *session, const std::string_view &payload) {
+      if (!(session->config.mlFeatureFlags & ML_FF_LIVE_DISPLAY_SWITCH) || !payload.empty()) {
+        BOOST_LOG(warning) << "Ignoring invalid host display list request"sv;
+        return;
+      }
+      send_host_display_list(session);
+    });
+
+    server->map(SS_HOST_DISPLAY_SWITCH_PTYPE, [&](session_t *session, const std::string_view &payload) {
+      if (!(session->config.mlFeatureFlags & ML_FF_LIVE_DISPLAY_SWITCH)) {
+        BOOST_LOG(warning) << "Ignoring display switch from a client that did not negotiate support"sv;
+        return;
+      }
+
+      const auto displays = video::get_display_list();
+      const auto display_index = parse_host_display_switch(payload, displays.names.size());
+      if (!display_index || !video::switch_display(*display_index)) {
+        BOOST_LOG(warning) << "Ignoring invalid host display switch request"sv;
+        return;
+      }
+
+      BOOST_LOG(info) << "Switching streamed display to index "sv << *display_index;
+      send_host_display_list(session);
+    });
+
+    server->map(SS_HOST_ACTIVE_WINDOW_DISPLAY_PTYPE, [&](session_t *session, const std::string_view &payload) {
+      if (!(session->config.mlFeatureFlags & ML_FF_ACTIVE_WINDOW_DISPLAY) || !(platf::get_capabilities() & platf::platform_caps::active_window_display) || !payload.empty()) {
+        BOOST_LOG(warning) << "Ignoring invalid active-window display request"sv;
+        return;
+      }
+
+      const auto display_index = video::active_window_display_index();
+      if (!display_index) {
+        BOOST_LOG(debug) << "Unable to resolve the display containing the active window"sv;
+        send_host_display_list(session);
+        return;
+      }
+
+      const auto displays = video::get_display_list();
+      if (displays.current_index != *display_index) {
+        if (!video::switch_display(*display_index)) {
+          BOOST_LOG(warning) << "Unable to switch to active-window display index "sv << *display_index;
+          return;
+        }
+        BOOST_LOG(info) << "Following active window to display index "sv << *display_index;
+      }
+      send_host_display_list(session);
+    });
+
+    server->map(SS_VIDEO_PAUSE_PTYPE, [&](session_t *session, const std::string_view &payload) {
+      const auto paused = parse_video_pause(payload);
+      if (!(session->config.mlFeatureFlags & ML_FF_VIDEO_PAUSE) || !paused) {
+        BOOST_LOG(warning) << "Ignoring invalid video pause request"sv;
+        return;
+      }
+
+      if (*paused) {
+        session->video.resume_requires_idr.store(true, std::memory_order_relaxed);
+        session->video.paused.store(true, std::memory_order_release);
+        BOOST_LOG(info) << "Pausing video transmission for inactive Moonlight window"sv;
+      } else {
+        const bool was_paused = session->video.paused.exchange(false, std::memory_order_acq_rel);
+        if (was_paused) {
+          session->video.idr_events->raise(true);
+          BOOST_LOG(info) << "Resuming video transmission with a fresh IDR frame"sv;
+        }
+      }
+    });
+
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
 
@@ -1260,7 +1752,7 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext));
+      handle_input_data(session, std::move(plaintext));
     });
 
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
@@ -1323,7 +1815,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext));
+        handle_input_data(session, std::move(plaintext));
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -1340,6 +1832,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool clipboard_image_pending = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1395,6 +1888,8 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            clipboard_image_pending |= send_clipboard_image_chunk(session);
           }
 
           ++pos;
@@ -1407,7 +1902,8 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      // Poll quickly while a clipboard image is being paced out chunk by chunk
+      server->iterate(clipboard_image_pending ? 1ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1640,6 +2136,15 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto *session = packet->channel_data;
+      if (session->video.paused.load(std::memory_order_acquire)) {
+        continue;
+      }
+      if (session->video.resume_requires_idr.load(std::memory_order_relaxed)) {
+        if (!packet->is_idr()) {
+          continue;
+        }
+        session->video.resume_requires_idr.store(false, std::memory_order_relaxed);
+      }
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};

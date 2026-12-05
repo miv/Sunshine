@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -43,6 +44,33 @@ namespace video {
   inline constexpr int format_h263p = 4;  ///< H.263+ wire identifier.
 
   constexpr int VIDEO_FORMAT_COUNT = format_h263p + 1;  ///< Number of supported wire codec identifiers.
+
+  struct display_list_t {
+    std::vector<std::string> names;
+    int current_index;
+  };
+
+  /** Enumerate displays compatible with the active encoder. */
+  display_list_t get_display_list();
+
+  /** Validate and enqueue a live display switch. */
+  bool switch_display(int display_index);
+
+  /**
+   * @brief Find a display name in an enumerated capture list.
+   *
+   * @param display_names Capture display names.
+   * @param display_name Display name to locate.
+   * @return Zero-based display index, or no value when not present.
+   */
+  std::optional<int> find_display_index(const std::vector<std::string> &display_names, std::string_view display_name);
+
+  /**
+   * @brief Locate the display containing the platform foreground window.
+   *
+   * @return Zero-based capture display index, or no value when unavailable.
+   */
+  std::optional<int> active_window_display_index();
 
   /**
    * @brief Encoding configuration requested by a remote client.

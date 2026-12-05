@@ -1181,6 +1181,10 @@ namespace platf {
   }
 #endif
 
+  void set_active_display([[maybe_unused]] input_t &input, [[maybe_unused]] const touch_port_t &touch_port) {
+    // libvirtualhid receives the active viewport with each pointer event.
+  }
+
   void move_mouse(input_t &input, int deltaX, int deltaY) {
     virtualhid::move_mouse(virtualhid::get_input_context(input), deltaX, deltaY);
   }

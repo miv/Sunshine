@@ -707,6 +707,7 @@ namespace video {
     safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
     safe::mail_raw_t::queue_t<packet_t> packets;  ///< Queue receiving encoded video packets for the stream sender.
     safe::mail_raw_t::event_t<bool> idr_events;  ///< Event raised when an IDR frame is requested.
+    safe::mail_raw_t::event_t<config_t> video_config_events;  ///< Event carrying live adaptive quality changes.
     safe::mail_raw_t::event_t<hdr_info_t> hdr_events;  ///< Event carrying updated HDR metadata.
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;  ///< Event carrying updated touch viewport metadata.
 
@@ -1647,6 +1648,7 @@ namespace video {
     return encoder_probe_state().modes;
   }
 
+  static std::atomic<int> active_display_index {-1};
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
@@ -1767,6 +1769,52 @@ namespace video {
     }
   }
 
+  display_list_t get_display_list() {
+    if (!chosen_encoder || !chosen_encoder->platform_formats) {
+      return {{}, -1};
+    }
+
+    auto names = platf::display_names(chosen_encoder->platform_formats->dev_type);
+    auto current = active_display_index.load(std::memory_order_relaxed);
+    if (current < 0 || current >= static_cast<int>(names.size())) {
+      refresh_displays(chosen_encoder->platform_formats->dev_type, names, current);
+    }
+    return {std::move(names), current};
+  }
+
+  bool switch_display(int display_index) {
+    const auto displays = get_display_list();
+    if (display_index < 0 || display_index >= static_cast<int>(displays.names.size())) {
+      return false;
+    }
+
+    active_display_index.store(display_index, std::memory_order_relaxed);
+    mail::man->event<int>(mail::switch_display)->raise(display_index);
+    return true;
+  }
+
+  std::optional<int> find_display_index(const std::vector<std::string> &display_names, std::string_view display_name) {
+    const auto display = std::find(display_names.begin(), display_names.end(), display_name);
+    if (display == display_names.end()) {
+      return std::nullopt;
+    }
+    return static_cast<int>(std::distance(display_names.begin(), display));
+  }
+
+  std::optional<int> active_window_display_index() {
+    if (!(platf::get_capabilities() & platf::platform_caps::active_window_display)) {
+      return std::nullopt;
+    }
+
+    const auto display_name = platf::active_window_display_name();
+    if (!display_name) {
+      return std::nullopt;
+    }
+
+    const auto displays = get_display_list();
+    return find_display_index(displays.names, *display_name);
+  }
+
   /**
    * @brief Run the shared display capture thread for asynchronous encoding.
    * @details Capture callbacks share this thread's session queues and reusable image pool.
@@ -1811,6 +1859,7 @@ namespace video {
     int display_p = -1;
     refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
     capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
+    active_display_index.store(display_p, std::memory_order_relaxed);
     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
     if (!disp) {
       return;
@@ -2003,6 +2052,7 @@ namespace video {
 
               // Process any pending display switch with the new list of displays
               capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
+              active_display_index.store(display_p, std::memory_order_relaxed);
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
@@ -2746,6 +2796,7 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto video_config_events = mail->event<config_t>(mail::video_config);
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2801,7 +2852,7 @@ namespace video {
       //
       // Ensure that this check occurs as close as possible to the encode call to prevent packets
       // in flight after encoder teardown.
-      if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+      if (shutdown_event->peek() || !images->running() || video_config_events->peek() || (reinit_event.peek() && frame_nr > 1)) {
         break;
       }
 
@@ -3009,6 +3060,7 @@ namespace video {
 
       // Process any pending display switch with the new list of displays
       capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
+      active_display_index.store(display_p, std::memory_order_relaxed);
 
       // reset_display() will sleep between retries
       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
@@ -3072,6 +3124,21 @@ namespace video {
             }
 
             continue;
+          }
+
+          if (ctx->video_config_events->peek()) {
+            auto requestedConfig = ctx->video_config_events->pop(0ms);
+            if (requestedConfig) {
+              ctx->config = *requestedConfig;
+              auto replacement = make_synced_session(disp.get(), encoder, *img, *ctx);
+              if (!replacement) {
+                BOOST_LOG(error) << "Could not recreate encoder for adaptive quality change"sv;
+                ctx->shutdown_event->raise(true);
+                continue;
+              }
+              replacement->session->request_idr_frame();
+              *pos = std::move(*replacement);
+            }
           }
 
           if (ctx->idr_events->peek()) {
@@ -3205,7 +3272,13 @@ namespace video {
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
 
+    auto video_config_events = mail->event<config_t>(mail::video_config);
     while (!shutdown_event->peek() && images->running()) {
+      if (auto requestedConfig = video_config_events->pop(0ms)) {
+        config = *requestedConfig;
+        mail->event<bool>(mail::idr)->raise(true);
+      }
+
       // Wait for the main capture event when the display is being reinitialized
       if (ref->reinit_event.peek()) {
         std::this_thread::sleep_for(20ms);
@@ -3290,6 +3363,7 @@ namespace video {
         mail->event<bool>(mail::shutdown),
         mail::man->queue<packet_t>(mail::video_packets),
         std::move(idr_events),
+        mail->event<config_t>(mail::video_config),
         mail->event<hdr_info_t>(mail::hdr),
         mail->event<input::touch_port_t>(mail::touch_port),
         config,
@@ -3660,6 +3734,15 @@ namespace video {
   }
 
   int probe_encoders() {
+#ifdef __APPLE__
+    // Wake sleeping displays once with a generous timeout: external monitors can take
+    // a few seconds, while the per-capture wake in platf::display() stays short so the
+    // many probe sessions don't stack waits.
+    if (!display_device::wake_display({}, 5s)) {
+      BOOST_LOG(warning) << "No display became active within 5s; encoder probing may fail"sv;
+    }
+#endif
+
     if (!allow_encoder_probing(display_device::enumerate_devices())) {
       // Error already logged
       return -1;
