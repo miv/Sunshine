@@ -8,7 +8,7 @@
       "ref": "master"
     },
     "url": "https://github.com/miv/moonlight-common-c.git",
-    "commit": "d88f9ff2b20db107b5acb7b66e69a2ca413ad1dc",
+    "commit": "629e99b32c17eff25781eeb25b26c54c83417b57",
     "dest": "flatpak-cpm/moonlight-common-c"
   }
 ]

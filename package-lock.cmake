@@ -85,7 +85,7 @@ CPMDeclarePackage(libvirtualhid
 # moonlight-common-c (miv protocol fork with the remote-desktop extensions, see docs/adr/0001)
 # renovate: datasource=git-refs depName=miv/moonlight-common-c
 # ref=master
-set(MOONLIGHT_COMMON_C_COMMIT d88f9ff2b20db107b5acb7b66e69a2ca413ad1dc)
+set(MOONLIGHT_COMMON_C_COMMIT 629e99b32c17eff25781eeb25b26c54c83417b57)
 CPMDeclarePackage(moonlight-common-c
         NAME moonlight-common-c
         GIT_REPOSITORY https://github.com/miv/moonlight-common-c.git
